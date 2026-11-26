@@ -1,31 +1,157 @@
-#!/usr/bin/env bash
+#!/usr/bin/env ruby
+# frozen_string_literal: true
 
-# Open git repo in Browser
+# ob: open the current git repo in the browser, at the current branch and
+# directory.
+#
+# Inside a Rex terminal, the URL opens on the device you're typing on: ob asks
+# Rex which client owns this terminal and, if it's another Mac, runs `open` on
+# that Mac's own Rex server over Tailscale.
 
-if ! git branch &>/dev/null; then
-  echo "ob opens the current repo in the browser. It respects the current branch and directory."
+require "json"
+require "open3"
+require "uri"
+
+USAGE = <<~TXT
+  Usage: ob [REMOTE]
+
+  Opens the current repo's REMOTE (default: origin) in the browser,
+  at the current branch and directory.
+TXT
+
+def sh(*cmd)
+  out, status = Open3.capture2(*cmd, err: File::NULL)
+  status.success? ? out.strip : nil
+rescue SystemCallError
+  nil
+end
+
+def git(*args) = sh("git", *args)
+
+def abort_with(msg)
+  warn msg
   exit 1
-fi
+end
 
-remote=${1:-origin}
-url=$(git remote -v | grep "$remote" | grep push | awk '{ print $2 }' | sed 's/\.git//')
-branch_name=$(git symbolic-ref -q HEAD)
-branch_name=${branch_name##refs/heads/}
-dir=$(git rev-parse --show-prefix)
+# git@host:owner/repo.git, ssh://git@host:22/owner/repo.git or
+# https://user:token@host/owner/repo.git -> https://host/owner/repo
+def web_url(remote_url)
+  base =
+    case remote_url
+    when %r{\A(https?://)(?:[^@/]+@)?(.+)\z}
+      "#{$1}#{$2}"
+    when %r{\A(?:ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.+)\z}
+      "https://#{$1}/#{$2}"
+    when %r{\A(?:[^@/]+@)?([^/:]+):(?!/)(.+)\z}
+      "https://#{$1}/#{$2}"
+    end
+  base&.sub(%r{/+\z}, "")&.sub(/\.git\z/, "")
+end
 
-if [[ -n $dir ]]; then
-  url="$url/tree/$branch_name/$dir"
-elif [[ $branch_name != "main" ]]; then
-  url="$url/tree/$branch_name"
-fi
+def escape_path(path)
+  path.split("/").map { URI.encode_uri_component(_1) }.join("/")
+end
 
+def default_branch(remote)
+  ref = git("symbolic-ref", "--short", "refs/remotes/#{remote}/HEAD")
+  return ref.delete_prefix("#{remote}/") if ref
 
-if [[ $url =~ ^https?: ]]; then
-  open "$url"
-elif [[ $url =~ ^git@ ]]; then
-  url=$(echo "$url" | sed 's#:#/#' | sed 's#git@#https://#')
-  open "$url"
+  %w[main master].find { git("show-ref", "--verify", "--quiet", "refs/remotes/#{remote}/#{_1}") } || "main"
+end
+
+# The branch name on the remote: the upstream's name if it tracks this remote,
+# otherwise the local name. Detached HEAD falls back to the commit.
+def remote_ref(remote)
+  local = git("symbolic-ref", "--quiet", "--short", "HEAD")
+  return git("rev-parse", "HEAD") unless local
+
+  upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+  upstream&.start_with?("#{remote}/") ? upstream.delete_prefix("#{remote}/") : local
+end
+
+def repo_url(remote)
+  remote_url = git("remote", "get-url", "--push", remote) or abort_with("No such remote: #{remote}")
+  url = web_url(remote_url) or abort_with("Remote URL not supported: #{remote_url}")
+
+  ref = remote_ref(remote)
+  dir = git("rev-parse", "--show-prefix").to_s.delete_suffix("/")
+
+  if !dir.empty? || ref != default_branch(remote)
+    url += "/tree/#{escape_path(ref)}"
+    url += "/#{escape_path(dir)}" unless dir.empty?
+  end
+  url
+end
+
+def open_locally(url)
+  opener = RUBY_PLATFORM.include?("darwin") ? "open" : "xdg-open"
+  system(opener, url) or abort_with("Could not open #{url}")
+end
+
+def rex_json(*args)
+  out = sh("rex", "--timeout", "5s", *args)
+  out && JSON.parse(out)
+rescue JSON::ParserError
+  nil
+end
+
+# The Rex client that owns this terminal, i.e. the one you're typing in.
+def rex_owner
+  return unless ENV["REX_BLOCK"]
+
+  owner = rex_json("block", "call", "size")&.dig("owner") or return
+  rex_json("client", "inspect", owner, "--json")&.dig("client")
+end
+
+# The Rex server running on the client's own machine. Each Rex Mac app is a
+# local (unix socket) client of its own server, under the same label, so look
+# for that label among the Rex servers on the tailnet. Servers named like the
+# client's node (ts-mba -> rex-mba) are tried first.
+def rex_server_for(client)
+  label = client.dig("info", "label")
+  node = client.dig("principal", "node").to_s
+  status = sh("tailscale", "status", "--json") or return
+  status = JSON.parse(status)
+
+  servers = status.fetch("Peer", {}).values
+    .select { _1["Online"] && _1["HostName"].to_s.start_with?("rex-") }
+    .map { "https://#{_1["DNSName"].delete_suffix(".")}" }
+  suffix = node.sub(/\A[^-]+-/, "")
+  servers = servers.partition { _1.start_with?("https://rex-#{suffix}.") }.flatten
+
+  return servers.first if label.nil? && servers.first&.start_with?("https://rex-#{suffix}.")
+
+  servers.find do |server|
+    rex_json("-S", server, "client", "ls", "--json")&.fetch("clients", [])&.any? do
+      _1.dig("principal", "transport") == "unix" && _1.dig("info", "label") == label
+    end
+  end
+rescue JSON::ParserError
+  nil
+end
+
+def open_on_rex_client(url, client)
+  unless client.dig("info", "platform") == "macos"
+    return warn("Can't open a browser on #{client.dig("info", "label") || "this Rex client"}: #{url}")
+  end
+
+  server = rex_server_for(client)
+  ok = server && system(
+    "rex", "-S", server, "--timeout", "5s",
+    "run", "--shell=none", "--focus=false", "--wait", "--", "/usr/bin/open", url,
+    out: File::NULL, err: File::NULL
+  )
+  ok or warn("Couldn't reach #{client.dig("info", "label") || "your device"}'s Rex server. Open it yourself: #{url}")
+end
+
+abort_with(USAGE) if %w[-h --help].include?(ARGV.first) || ARGV.size > 1
+abort_with("Not in a git repo.\n\n#{USAGE}") unless git("rev-parse", "--is-inside-work-tree")
+
+url = repo_url(ARGV.first || "origin")
+client = rex_owner
+
+if client && client.dig("principal", "transport") != "unix"
+  open_on_rex_client(url, client)
 else
-  echo "Remote URL not supported: $url"
-  exit 1
-fi
+  open_locally(url)
+end
