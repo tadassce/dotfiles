@@ -37,6 +37,7 @@ alias hr='~/src/dotfiles/herdr/remote-window' # hr mini
 # macOS
 if [[ `uname -s` == 'Darwin' ]]; then
   alias bs='brew services'
+  alias studio-now='launchctl kickstart "gui/$(id -u)/me.tadas.things-studio"'
   alias brewupd='brew update && print -P "%F{blue}==>%f Outdated" && brew outdated'
   alias brewupg="brew upgrade && brew cleanup"
   # Must be an alias, not a symlink: the binary needs its bundle context.
