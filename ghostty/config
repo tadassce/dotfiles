@@ -1,6 +1,6 @@
 # vim: ft=config
 
-font-family = "JetBrains Mono"
+font-family = "JetBrains Mono NL"
 font-size = 16
 theme = light:Catppuccin Latte,dark:Catppuccin Mocha
 macos-icon = custom
