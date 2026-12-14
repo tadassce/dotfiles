@@ -11,6 +11,14 @@ set linespace=0
 
 set cc=
 
+" Copy plain yanks to macOS while keeping deletes and plain p local.
+augroup macvim_yank_clipboard
+  autocmd!
+  autocmd TextYankPost * if v:event.operator ==# 'y' && empty(v:event.regname) |
+        \ call setreg('*', v:event.regcontents, v:event.regtype) |
+        \ endif
+augroup END
+
 
 " -- Appearance -------------------------------------------------------
 
