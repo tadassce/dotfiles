@@ -16,7 +16,6 @@ o.ignorecase = true
 o.hlsearch = true
 o.showmatch = true
 o.splitbelow = true
-o.laststatus = 2
 o.showmode = true
 o.wildmode = 'longest:full,full'
 o.shortmess:append('I') -- don't show startup message when opening Vim without a file
